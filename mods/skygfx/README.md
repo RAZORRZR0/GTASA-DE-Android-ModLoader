@@ -10,8 +10,9 @@ AML mod for GTA SA Definitive Edition (UE 4.26, arm64). Logcat tag: `SkyGfx`.
 | `core.cpp` | Entry point (`MYMOD`, `ON_MOD_LOAD`), `SkyGfx.ini` parser, engine symbol lookup, actor hook fan-out, `GTAML_OnConfigChanged`. |
 | `probes.cpp` | On-device diagnostics. Built always, runs only when `[Debug] Probes=1` (also makes `vkhook.cpp` log the Vulkan frame structure, `P7`). |
 | `vkhook.cpp` | Intercepts UE's Vulkan RHI (loader `vkGet*ProcAddr`, wrappers for libUE4.so only); finds the scene pass before the HUD; shadows and replays UE's command-buffer state around the effects. |
-| `vkfx.cpp`, `shaders/` | The PC post effects as Vulkan passes on that frame: water drops, SpeedFX, radiosity, PS2 grain (PC `postfx.cpp`). `shaders/build.sh` regenerates `shaders_spv.h`. |
+| `vkfx.cpp`, `shaders/` | The PC post effects as Vulkan passes on that frame: water drops, SpeedFX, radiosity, PS2 grain (PC `postfx.cpp`), and `[Graphics] FSR` (AMD FSR 1 EASU + RCAS from `shaders/ffx_*.h`, MIT, `shaders/ffx_LICENSE.txt`) redoing UE's upscale from its low-resolution frame. `shaders/build.sh` regenerates `shaders_spv.h`. |
 | `fxstate.cpp`, `fx.h` | Game-thread inputs for the effects (SpeedFX row, rain grain, water-drop state and sources), handed to the render thread. |
+| `graphics.cpp` | `[Graphics]`: PC-style detail choices (view/mesh/shadow distance, shadow quality, anti-aliasing, texture filtering) as mobile-renderer cvars set with `SetByCode`, which outranks DE's menu presets. Choice 0 keeps the game's value. All apply live. |
 | `SkyGfx.ini` | Settings, shown by ModMenu. Defaults match `Config` in `skygfx.h` and PC SkyGfxDE. |
 
 Features are added as their own `.cpp` files that register with `static skygfx::Registrar`. They read `skygfx::cfg` and subscribe to actor functions with `skygfx::Observe`. They do not define `MYMOD` or `ON_MOD_LOAD`.

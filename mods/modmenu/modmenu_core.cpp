@@ -306,6 +306,7 @@ std::string FindIni(const std::string& modName, const std::vector<std::string>& 
                     const std::map<std::string, std::string>& links) {
     const std::string key = NormalizeName(modName);
     auto it = links.find(key);
+    if (it != links.end() && it->second.empty()) return "";  // "mod =": no settings page (its own UI has them)
     if (it != links.end() && std::find(iniFiles.begin(), iniFiles.end(), it->second) != iniFiles.end())
         return it->second;
     for (const std::string& f : iniFiles)
@@ -409,6 +410,11 @@ std::string FormatNumber(double v, ValueKind kind) {
     while (s.size() > 1 && s.back() == '0' && s[s.size() - 2] != '.') s.pop_back();
     if (s == "-0.0") s = "0.0";
     return s;
+}
+
+// A string key's new value: one line, no ini comment markers, no surrounding blanks (the reader trims them).
+bool IsSafeText(const std::string& value) {
+    return value.find_first_of("\r\n;#") == std::string::npos && Trim(value) == value;
 }
 
 }  // namespace modmenu

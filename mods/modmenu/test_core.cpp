@@ -194,7 +194,37 @@ static void TestLinks(const std::string& src) {
     CHECK(shipped.Load(kShippedLinks));
     auto sm = ParseLinks(shipped);
     CHECK(sm.count("propfix") && sm["propfix"] == "GTA_Prop_Fix.ini");
+    // and gives coop and loadingmusic no tab, though coop.ini / LoadingMusic.ini match their names
+    CHECK(FindIni("libcoop", {"coop.ini", "SkyGfx.ini"}, sm).empty());
+    CHECK(FindIni("loadingmusic", {"LoadingMusic.ini"}, sm).empty());
+    CHECK(FindIni("skygfx", {"coop.ini", "SkyGfx.ini"}, sm) == "SkyGfx.ini");
 
+    RemoveDir(dir);
+}
+
+static void TestActionKey() {
+    // The coop Action key: four labels make it a Choice the menu cycles; the mod resets it to 0 after acting.
+    const std::string src =
+        "[Actions]\n"
+        "; Runs once, then the mod sets it back to 0.\n"
+        "; 0 = -\n"
+        "; 1 = Host a game\n"
+        "; 2 = Join\n"
+        "; 3 = Leave\n"
+        "Action=0\n";
+    std::string dir = MakeTempDir();
+    CHECK(WriteFileAtomic(dir + "/coop.ini", src));
+    IniDoc doc;
+    CHECK(doc.Load(dir + "/coop.ini"));
+    const IniKey* a = doc.Find("Actions.Action");
+    CHECK(a && a->kind == ValueKind::Choice && a->value == "0");
+    if (a) {
+        CHECK(a->labels.size() == 4 && a->labels[1].value == 1 && a->labels[3].value == 3);
+        CHECK(a->labels.size() == 4 && !a->labels[1].text.empty());
+    }
+    CHECK(doc.Set("Actions.Action", "2") && doc.Save());
+    IniDoc re;
+    CHECK(re.Load(dir + "/coop.ini") && re.Find("Actions.Action") && re.Find("Actions.Action")->value == "2");
     RemoveDir(dir);
 }
 
@@ -208,6 +238,7 @@ int main(int argc, char** argv) {
     TestIni(src);
     TestMods();
     TestLinks(src);
+    TestActionKey();
     // Number stepping.
     CHECK(StepNumber("60", ValueKind::Int, 1) == "61");
     CHECK(StepNumber("0", ValueKind::Int, -1) == "0");
@@ -239,6 +270,9 @@ int main(int argc, char** argv) {
     CHECK(FormatNumber(-0.001, ValueKind::Float) == "0.0");
     CHECK(FormatNumber(14.6, ValueKind::Int) == "15");
     CHECK(FormatNumber(-2.5, ValueKind::Int) == "-3");
+    // String keys saved from the text dialog: one line, no comment markers, no surrounding blanks.
+    CHECK(IsSafeText("Player 1") && IsSafeText(""));
+    CHECK(!IsSafeText("a;b") && !IsSafeText("a#b") && !IsSafeText("a\nb") && !IsSafeText(" x") && !IsSafeText("x "));
     printf("%d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

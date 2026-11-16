@@ -7,3 +7,5 @@ nm_*.txt
 obj/
 libs/
 out/
+*.pak
+__pycache__/

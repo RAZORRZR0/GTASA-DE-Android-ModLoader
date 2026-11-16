@@ -16,7 +16,8 @@ struct Device {
 const Device* Get();
 
 // The frame's scene is complete in `image` (a swapchain image, in `layout`) and the HUD is not drawn yet: called on the
-// thread recording `cb`, right after the first swapchain render pass with draws ends, at most once per present. The
+// thread recording `cb`, right after the first swapchain render pass with draws ends if it is the single-draw scene
+// composite (menu frames draw their UI there and get no call), at most once per present. The
 // callback records its work into `cb` and must leave `image` in `layout` again.
 struct Target {
     VkCommandBuffer cb;
@@ -24,6 +25,10 @@ struct Target {
     VkFormat format;
     VkExtent2D extent;
     VkImageLayout layout;
+    // With [Graphics] FSR on: the low-resolution frame the composite upscaled (UE's view, in SHADER_READ_ONLY_OPTIMAL),
+    // or null when none was found.
+    VkImageView source;
+    VkExtent2D sourceExtent;
 };
 // Returns whether it recorded anything into t.cb.
 typedef bool (*SceneDoneFn)(const Target& t);

@@ -105,5 +105,7 @@ std::string ModTitle(const std::string& modName, const std::string& iniFile);
 bool ParseRange(const std::string& description, double& lo, double& hi);
 // A slider value as ini text: Int rounded, Float with 2 decimals, trailing zeros trimmed to one ("1.50" -> "1.5").
 std::string FormatNumber(double v, ValueKind kind);
+// Text a string key can take (see IsSafeText in modmenu_core.cpp).
+bool IsSafeText(const std::string& value);
 
 }  // namespace modmenu

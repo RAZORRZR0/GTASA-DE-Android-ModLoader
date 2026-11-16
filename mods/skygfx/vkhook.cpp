@@ -12,6 +12,7 @@
 #include <dlfcn.h>
 #include <mod/amlmod.h>
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <mutex>
 #include <stdio.h>
@@ -71,6 +72,10 @@ PFN_vkCmdSetDepthBounds r_SetDepthBounds;
 PFN_vkCmdSetStencilCompareMask r_SetStencilCompareMask;
 PFN_vkCmdSetStencilWriteMask r_SetStencilWriteMask;
 PFN_vkCmdSetStencilReference r_SetStencilReference;
+PFN_vkCreateImage r_CreateImage;
+PFN_vkUpdateDescriptorSets r_UpdateDescriptorSets;
+PFN_vkDestroyImageView r_DestroyImageView;
+PFN_vkDestroyImage r_DestroyImage;
 
 // ---------------------------------------------------------------- tracking (g_mu)
 struct SwapInfo { VkSwapchainKHR swapchain; VkFormat format; VkExtent2D extent; };
@@ -81,6 +86,11 @@ std::unordered_map<VkImage, SwapInfo> g_swapImages;
 std::unordered_map<VkImageView, VkImage> g_viewImage;
 std::unordered_map<VkFramebuffer, std::vector<VkImage>> g_fbImages;
 std::unordered_map<VkRenderPass, std::vector<Attachment>> g_rpAttachments;
+// For FSR: UE's images and which image views its descriptor sets sample, to find the low-resolution frame the scene
+// composite upscales. Only tracked while FSR or the probes are on (UE updates descriptor sets for every draw).
+struct ImageInfo { VkExtent2D extent; VkFormat format; };
+std::unordered_map<VkImage, ImageInfo> g_images;
+std::unordered_map<VkDescriptorSet, std::vector<VkImageView>> g_setViews;
 
 // The pass being recorded on this thread (a command buffer is recorded on one thread at a time).
 struct Pass { bool screen = false; int draws = 0; Target target{}; };
@@ -342,7 +352,6 @@ VkResult VKAPI_CALL H_GetSwapchainImages(VkDevice d, VkSwapchainKHR sc, uint32_t
     }
     return r;
 }
-
 VkResult VKAPI_CALL H_CreateImageView(VkDevice d, const VkImageViewCreateInfo* ci, const VkAllocationCallbacks* a,
                                       VkImageView* out) {
     const VkResult r = r_CreateImageView(d, ci, a, out);
@@ -351,6 +360,93 @@ VkResult VKAPI_CALL H_CreateImageView(VkDevice d, const VkImageViewCreateInfo* c
         g_viewImage[*out] = ci->image;
     }
     return r;
+}
+
+// UE destroys and recreates its render targets (e.g. around the pause menu); descriptor sets may still name the dead
+// views, so FindSource only accepts views that are alive here (a dead view handed to FSR crashed the driver).
+void VKAPI_CALL H_DestroyImageView(VkDevice d, VkImageView v, const VkAllocationCallbacks* a) {
+    {
+        std::lock_guard<std::mutex> l(g_mu);
+        g_viewImage.erase(v);
+    }
+    r_DestroyImageView(d, v, a);
+}
+
+void VKAPI_CALL H_DestroyImage(VkDevice d, VkImage i, const VkAllocationCallbacks* a) {
+    {
+        std::lock_guard<std::mutex> l(g_mu);
+        g_images.erase(i);
+    }
+    r_DestroyImage(d, i, a);
+}
+
+VkResult VKAPI_CALL H_CreateImage(VkDevice d, const VkImageCreateInfo* ci, const VkAllocationCallbacks* a, VkImage* out) {
+    const VkResult r = r_CreateImage(d, ci, a, out);
+    if (r == VK_SUCCESS && ci->imageType == VK_IMAGE_TYPE_2D) {
+        std::lock_guard<std::mutex> l(g_mu);
+        g_images[*out] = { { ci->extent.width, ci->extent.height }, ci->format };
+    }
+    return r;
+}
+
+void VKAPI_CALL H_UpdateDescriptorSets(VkDevice d, uint32_t nw, const VkWriteDescriptorSet* w, uint32_t nc,
+                                       const VkCopyDescriptorSet* c) {
+    {
+        std::lock_guard<std::mutex> l(g_mu);
+        for (uint32_t i = 0; i < nw; ++i) {
+            const VkDescriptorType t = w[i].descriptorType;
+            if (t != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER && t != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) continue;
+            std::vector<VkImageView>& v = g_setViews[w[i].dstSet];  // indexed by binding (array element 0 only)
+            if (w[i].dstArrayElement != 0) continue;
+            if (v.size() <= w[i].dstBinding) v.resize(w[i].dstBinding + 1, VK_NULL_HANDLE);
+            v[w[i].dstBinding] = w[i].pImageInfo[0].imageView;
+        }
+    }
+    r_UpdateDescriptorSets(d, nw, w, nc, c);
+}
+
+// The largest image the scene composite samples that is smaller than the screen with the screen's shape, first by
+// binding: UE's low-resolution frame (FSR's input). Measured (v1.87.0, P8): in play binding 1 is that frame (later
+// bindings hold same-sized helper buffers, the rest are small textures); the pause menu's composite samples only a
+// 512x512 backdrop, which must not be taken for the frame.
+void FindSource(VkCommandBuffer cb) {
+    const Shadow& s = ShadowFor(cb);
+    const VkExtent2D screen = t_pass.target.extent;
+    // shortcut: FSR redraws the whole screen from the whole source, so a composite into part of the screen (DE's 16:9
+    // cutscenes on a wider phone: the picture came out cropped beside a black strip) keeps UE's own upscale; upgrade
+    // to FSR into that viewport if those frames should get it too.
+    if (!s.viewports.empty() && (std::fabs(s.viewports[0].width) < screen.width - 1.0f ||
+                                 std::fabs(s.viewports[0].height) < screen.height - 1.0f)) {
+        if (cfg.probes && g_frames % 300 == 0)
+            SKY_LOG("P8 composite viewport %.0fx%.0f of %ux%u: no FSR", std::fabs(s.viewports[0].width),
+                    std::fabs(s.viewports[0].height), screen.width, screen.height);
+        return;
+    }
+    std::lock_guard<std::mutex> l(g_mu);
+    for (const auto& kv : s.desc)
+        for (VkDescriptorSet set : kv.second.sets) {
+            auto sv = g_setViews.find(set);
+            if (sv == g_setViews.end()) continue;
+            for (VkImageView view : sv->second) {
+                auto vi = g_viewImage.find(view);
+                if (vi == g_viewImage.end()) continue;
+                auto ii = g_images.find(vi->second);
+                if (ii == g_images.end()) continue;
+                const ImageInfo& info = ii->second;
+                if (cfg.probes && g_frames % 300 == 0)
+                    SKY_LOG("P8 composite samples set=%u image %ux%u format %d (screen %ux%u)", kv.first,
+                            info.extent.width, info.extent.height, info.format, screen.width, screen.height);
+                const VkExtent2D& e = info.extent;
+                const VkExtent2D& best = t_pass.target.sourceExtent;
+                const bool screenShaped = (uint64_t)e.width * screen.height <= (uint64_t)e.height * screen.width * 101 / 100 &&
+                                          (uint64_t)e.height * screen.width <= (uint64_t)e.width * screen.height * 101 / 100;
+                if (e.width < screen.width && e.height < screen.height && screenShaped &&
+                    e.width * e.height > best.width * best.height) {
+                    t_pass.target.source = view;
+                    t_pass.target.sourceExtent = e;
+                }
+            }
+        }
 }
 
 VkResult VKAPI_CALL H_CreateFramebuffer(VkDevice d, const VkFramebufferCreateInfo* ci, const VkAllocationCallbacks* a,
@@ -415,7 +511,9 @@ void BeginPass(VkCommandBuffer cb, VkRenderPass rp, VkFramebuffer fb, const VkRe
     }
 }
 
-// After the pass ended: the first swapchain pass with draws of the frame is the scene composite.
+// After the pass ended: the first swapchain pass with draws of the frame is the scene composite, one full-screen draw.
+// Menus draw their UI in that pass instead (pause: 7 draws, binding the stale, unrendered scene frame): no effects there,
+// as on PC, where CPostEffects only runs over the game scene.
 void EndPass() {
     if (!t_pass.screen) return;
     if (cfg.probes) {
@@ -424,7 +522,7 @@ void EndPass() {
         snprintf(buf, sizeof buf, ":%d)", t_pass.draws);
         g_seq += buf;
     }
-    if (t_pass.draws > 0 && g_sceneDone && !g_fxDone.exchange(true)) {
+    if (t_pass.draws > 0 && g_sceneDone && !g_fxDone.exchange(true) && t_pass.draws == 1) {
         g_hits.fetch_add(1);
         if (!ShadowFor(t_pass.target.cb).begun) g_unbegun.fetch_add(1);
         else if (g_sceneDone(t_pass.target)) Replay(t_pass.target.cb);  // UE's next pass must find the state it left
@@ -453,12 +551,14 @@ void VKAPI_CALL H_EndRenderPass2(VkCommandBuffer cb, const VkSubpassEndInfo* ei)
 }
 
 void VKAPI_CALL H_Draw(VkCommandBuffer cb, uint32_t vc, uint32_t ic, uint32_t fv, uint32_t fi) {
-    if (t_pass.screen) ++t_pass.draws;
+    if (t_pass.screen && t_pass.draws++ == 0 && !g_fxDone.load() && (cfg.fsr || (cfg.probes && g_frames % 300 == 0)))
+        FindSource(cb);
     r_Draw(cb, vc, ic, fv, fi);
 }
 
 void VKAPI_CALL H_DrawIndexed(VkCommandBuffer cb, uint32_t ic, uint32_t inst, uint32_t fi, int32_t vo, uint32_t fin) {
-    if (t_pass.screen) ++t_pass.draws;
+    if (t_pass.screen && t_pass.draws++ == 0 && !g_fxDone.load() && (cfg.fsr || (cfg.probes && g_frames % 300 == 0)))
+        FindSource(cb);
     r_DrawIndexed(cb, ic, inst, fi, vo, fin);
 }
 
@@ -487,6 +587,10 @@ PFN_vkVoidFunction Wrap(const char* name, PFN_vkVoidFunction real) {
     W("vkDestroySwapchainKHR", r_DestroySwapchain, H_DestroySwapchain)
     W("vkGetSwapchainImagesKHR", r_GetSwapchainImages, H_GetSwapchainImages)
     W("vkCreateImageView", r_CreateImageView, H_CreateImageView)
+    W("vkCreateImage", r_CreateImage, H_CreateImage)
+    W("vkDestroyImageView", r_DestroyImageView, H_DestroyImageView)
+    W("vkDestroyImage", r_DestroyImage, H_DestroyImage)
+    W("vkUpdateDescriptorSets", r_UpdateDescriptorSets, H_UpdateDescriptorSets)
     W("vkCreateFramebuffer", r_CreateFramebuffer, H_CreateFramebuffer)
     W("vkCreateRenderPass", r_CreateRenderPass, H_CreateRenderPass)
     W("vkCreateRenderPass2KHR", r_CreateRenderPass2, H_CreateRenderPass2)

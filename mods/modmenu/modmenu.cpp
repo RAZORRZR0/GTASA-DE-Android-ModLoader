@@ -9,6 +9,7 @@
 #include <time.h>
 #include <dlfcn.h>
 #include <algorithm>
+#include <atomic>
 #include <map>
 #include <string>
 #include <vector>
@@ -235,7 +236,7 @@ static modmenu::ModList g_mods;
 static std::vector<modmenu::IniDoc> g_docs;  // ini of the open mod page (0 or 1 entries)
 
 enum class RowKind { Selection, Message, Slider };
-enum class Act { None, OpenMod, ToggleMod, IniKey };
+enum class Act { None, OpenMod, ToggleMod, IniKey, IniText };
 struct Row {
     void* obj;
     RowKind kind;
@@ -382,7 +383,7 @@ static void StepKey(const std::string& id, int dir, size_t mod) {
     } else if (k->kind == modmenu::ValueKind::Int || k->kind == modmenu::ValueKind::Float) {
         next = modmenu::StepNumber(k->value, k->kind, dir);
     } else {
-        return;  // shortcut: strings are read-only (no text input); use the slider row's text box if a mod needs it
+        return;  // strings are edited in the text dialog (Act::IniText)
     }
     if (!doc.Set(id, next) || !doc.Save()) { LOG("could not save %s", id.c_str()); return; }
     if (ConfigChanged_Fn fn = LiveHook(mod)) fn();
@@ -399,6 +400,100 @@ static void SaveNumber(const std::string& id, double v, size_t mod) {
     if (next == k->value) return;
     if (!doc.Set(id, next) || !doc.Save()) { LOG("could not save %s", id.c_str()); return; }
     if (ConfigChanged_Fn fn = LiveHook(mod)) fn();
+}
+
+// ---- Text input for string keys ---------------------------------------------------------
+// A non-cancelable AlertDialog holding an EditText. The Java UI thread builds it; the game tick (PollTextDialog)
+// saves the text once the dialog is closed, which only its OK button does.
+static std::atomic<jobject> g_textDialog{nullptr};  // global ref while the dialog is open
+static jobject g_textEdit = nullptr;                 // global ref to the EditText inside it
+static std::string g_textKey, g_textTitle, g_textInit;
+static size_t g_textMod = 0;
+
+static void OpenTextDialogOnUi(void*) {  // Java UI thread
+    JNIEnv* env = aml->GetJNIEnvironment();
+    jobject ctx = aml->GetCurrentContext();
+    if (!env || !ctx) return;
+    jclass builderCls = env->FindClass("android/app/AlertDialog$Builder");
+    jclass editCls = env->FindClass("android/widget/EditText");
+    if (!builderCls || !editCls) { env->ExceptionClear(); LOG("text dialog: Android class missing"); return; }
+    jmethodID builderNew = env->GetMethodID(builderCls, "<init>", "(Landroid/content/Context;)V");
+    jmethodID setTitle = env->GetMethodID(builderCls, "setTitle", "(Ljava/lang/CharSequence;)Landroid/app/AlertDialog$Builder;");
+    jmethodID setView = env->GetMethodID(builderCls, "setView", "(Landroid/view/View;)Landroid/app/AlertDialog$Builder;");
+    jmethodID setCancelable = env->GetMethodID(builderCls, "setCancelable", "(Z)Landroid/app/AlertDialog$Builder;");
+    jmethodID setPositive = env->GetMethodID(builderCls, "setPositiveButton", "(Ljava/lang/CharSequence;Landroid/content/DialogInterface$OnClickListener;)Landroid/app/AlertDialog$Builder;");
+    jmethodID show = env->GetMethodID(builderCls, "show", "()Landroid/app/AlertDialog;");
+    jmethodID editNew = env->GetMethodID(editCls, "<init>", "(Landroid/content/Context;)V");
+    jmethodID setText = env->GetMethodID(editCls, "setText", "(Ljava/lang/CharSequence;)V");
+    jmethodID setSingleLine = env->GetMethodID(editCls, "setSingleLine", "(Z)V");
+    if (env->ExceptionCheck()) { env->ExceptionClear(); LOG("text dialog: Android method missing"); return; }
+    jobject edit = env->NewObject(editCls, editNew, ctx);
+    env->CallVoidMethod(edit, setText, env->NewStringUTF(g_textInit.c_str()));
+    env->CallVoidMethod(edit, setSingleLine, JNI_TRUE);
+    jobject builder = env->NewObject(builderCls, builderNew, ctx);
+    builder = env->CallObjectMethod(builder, setTitle, env->NewStringUTF(g_textTitle.c_str()));
+    builder = env->CallObjectMethod(builder, setView, edit);
+    builder = env->CallObjectMethod(builder, setCancelable, JNI_FALSE);
+    builder = env->CallObjectMethod(builder, setPositive, env->NewStringUTF("OK"), (jobject)nullptr);  // null listener: OK just closes
+    jobject dialog = env->CallObjectMethod(builder, show);
+    if (env->ExceptionCheck() || !dialog) { env->ExceptionClear(); LOG("text dialog: could not show"); return; }
+    g_textEdit = env->NewGlobalRef(edit);
+    g_textDialog.store(env->NewGlobalRef(dialog));
+}
+
+// Saves a string key typed in the dialog. The value must be one ini value (modmenu::IsSafeText), else the old one stays.
+static void SaveText(const std::string& id, const std::string& value, size_t mod) {
+    if (g_docs.empty()) return;
+    modmenu::IniDoc& doc = g_docs[0];
+    const modmenu::IniKey* k = doc.Find(id);
+    if (!k || value == k->value) return;
+    if (!modmenu::IsSafeText(value)) {
+        aml->ShowToast(false, "Not saved: no ; # or line breaks, and no spaces at the ends");
+        return;
+    }
+    if (!doc.Set(id, value) || !doc.Save()) { LOG("could not save %s", id.c_str()); return; }
+    if (ConfigChanged_Fn fn = LiveHook(mod)) fn();
+    for (Row& r : g_rows) if (r.key == id && r.mod == mod) { r.value = value; r.dirty = true; }
+}
+
+// Game thread: once the dialog is closed, takes its text and saves it.
+static void PollTextDialog() {
+    jobject dialog = g_textDialog.load();
+    if (!dialog) return;
+    JNIEnv* env = aml->GetJNIEnvironment();
+    if (!env) return;
+    jclass dialogCls = env->GetObjectClass(dialog);
+    jmethodID isShowing = env->GetMethodID(dialogCls, "isShowing", "()Z");
+    if (env->ExceptionCheck()) { env->ExceptionClear(); return; }
+    const bool showing = env->CallBooleanMethod(dialog, isShowing);
+    env->DeleteLocalRef(dialogCls);
+    if (showing) return;
+    jclass editCls = env->GetObjectClass(g_textEdit);
+    jobject text = env->CallObjectMethod(g_textEdit, env->GetMethodID(editCls, "getText", "()Landroid/text/Editable;"));
+    jstring js = (jstring)env->CallObjectMethod(text, env->GetMethodID(env->GetObjectClass(text), "toString", "()Ljava/lang/String;"));
+    const char* c = env->GetStringUTFChars(js, nullptr);
+    const std::string value = c;
+    env->ReleaseStringUTFChars(js, c);
+    env->DeleteLocalRef(js);
+    env->DeleteLocalRef(text);
+    env->DeleteLocalRef(editCls);
+    env->DeleteGlobalRef(g_textEdit);
+    g_textEdit = nullptr;
+    env->DeleteGlobalRef(dialog);
+    g_textDialog.store(nullptr);
+    SaveText(g_textKey, value, g_textMod);
+}
+
+// Opens the text dialog for a string row: one at a time; the dialog itself is built on the Java UI thread.
+static void OpenTextDialog(const Row& r) {
+    if (g_textDialog.load() || g_docs.empty()) return;
+    const modmenu::IniKey* k = g_docs[0].Find(r.key);
+    if (!k) return;
+    g_textKey = r.key;
+    g_textMod = r.mod;
+    g_textTitle = r.label;
+    g_textInit = k->value;
+    aml->PushToJavaUIThread(OpenTextDialogOnUi);
 }
 
 // ---- Building rows -------------------------------------------------------------------
@@ -546,7 +641,7 @@ static void Build() {
                            (k.kind == modmenu::ValueKind::Choice && !k.labels.empty())) {
                     AddRow(sel, RowKind::Selection, Act::IniKey, m, k.id, label, KeyValueText(k));
                 } else {
-                    AddRow(msg, RowKind::Message, Act::None, m, k.id, label, k.value);  // strings: read-only
+                    AddRow(sel, RowKind::Selection, Act::IniText, m, k.id, label, k.value);  // strings: edited in the text dialog
                 }
             }
         }
@@ -613,6 +708,10 @@ static void Activate(Row& r, int dir) {  // dir: +1 next / -1 previous / 0 body 
         if (const modmenu::IniKey* k = g_docs.empty() ? nullptr : g_docs[0].Find(r.key)) r.value = KeyValueText(*k);
         LOG("%s -> %s", r.key.c_str(), r.value.c_str());
         break;
+    case Act::IniText:
+        if (dir) return;  // arrows do nothing on a text row
+        OpenTextDialog(r);
+        return;
     case Act::None:
         return;
     }
@@ -764,6 +863,7 @@ static void AfterCall(void* obj, void* func) {
     if (Is(fn, N_Tick)) {
         if (g_needBuild && g_list) { g_needBuild = false; Build(); }
         if (!g_tabsDone) FixTabs();
+        PollTextDialog();
         for (Row& r : g_rows) if (r.dirty) { r.dirty = false; Render(r); }
     }
 }

@@ -144,7 +144,7 @@ VkDescriptorSetLayout g_setLayout;
 VkPipelineLayout g_layout;
 VkRenderPass g_rpLoad;    // onto the frame: load, store, colour-attachment layout throughout
 VkRenderPass g_rpTarget;  // into an intermediate: contents discarded, left for sampling
-enum Pipe { kCopyAlpha, kCopyOpaque, kThresh, kCopyAdd, kGrain, kDrop, kPipes };
+enum Pipe { kCopyAlpha, kCopyOpaque, kThresh, kCopyAdd, kGrain, kDrop, kEasu, kRcas, kPipes };
 VkPipeline g_pipe[kPipes];
 bool g_initFailed = false;
 
@@ -241,8 +241,9 @@ bool InitPipelines(VkFormat f) {
     ok = ok && g_rpLoad && g_rpTarget;
     VkShaderModule quad = Module(kSpv_quad_vert, sizeof kSpv_quad_vert), copy = Module(kSpv_copy_frag, sizeof kSpv_copy_frag),
                    thresh = Module(kSpv_thresh_frag, sizeof kSpv_thresh_frag), grain = Module(kSpv_grain_frag, sizeof kSpv_grain_frag),
-                   dropV = Module(kSpv_drop_vert, sizeof kSpv_drop_vert), dropF = Module(kSpv_drop_frag, sizeof kSpv_drop_frag);
-    ok = ok && quad && copy && thresh && grain && dropV && dropF;
+                   dropV = Module(kSpv_drop_vert, sizeof kSpv_drop_vert), dropF = Module(kSpv_drop_frag, sizeof kSpv_drop_frag),
+                   easu = Module(kSpv_easu_frag, sizeof kSpv_easu_frag), rcas = Module(kSpv_rcas_frag, sizeof kSpv_rcas_frag);
+    ok = ok && quad && copy && thresh && grain && dropV && dropF && easu && rcas;
     if (ok) {
         g_pipe[kCopyAlpha] = MakePipeline(quad, copy, 1, false);
         g_pipe[kCopyOpaque] = MakePipeline(quad, copy, 0, false);
@@ -250,9 +251,11 @@ bool InitPipelines(VkFormat f) {
         g_pipe[kCopyAdd] = MakePipeline(quad, copy, 2, false);
         g_pipe[kGrain] = MakePipeline(quad, grain, 3, false);
         g_pipe[kDrop] = MakePipeline(dropV, dropF, 1, true);
+        g_pipe[kEasu] = MakePipeline(quad, easu, 0, false);
+        g_pipe[kRcas] = MakePipeline(quad, rcas, 0, false);
         for (VkPipeline p : g_pipe) ok = ok && p;
     }
-    for (VkShaderModule m : { quad, copy, thresh, grain, dropV, dropF })
+    for (VkShaderModule m : { quad, copy, thresh, grain, dropV, dropF, easu, rcas })
         if (m) vk.DestroyShaderModule(D, m, nullptr);
     if (!ok) SKY_LOG("vkfx: pipeline creation failed (format %d): post effects off", f);
     return ok;
@@ -261,6 +264,8 @@ bool InitPipelines(VkFormat f) {
 // ---------------------------------------------------------------- frame-sized resources (PC Sized)
 uint32_t W = 0, H = 0;
 Image g_copy;        // CPostEffects::pRasterFrontBuffer
+Image g_fsr;         // FSR: the EASU result, sharpened onto the frame by RCAS (made on first use)
+VkDescriptorSet g_setFsr = VK_NULL_HANDLE;
 Image g_rad[8];      // radiosity halvings [0, g_radN), threshold result [g_radN]
 int g_radN = 0;
 Image g_grainTex;    // 64x64 R8
@@ -289,6 +294,8 @@ bool MakeFb(Image& im) {
 
 void FreeSized() {
     FreeImage(g_copy);
+    if (g_fsr.image) FreeImage(g_fsr);
+    g_setFsr = VK_NULL_HANDLE;
     for (Image& r : g_rad) if (r.image) FreeImage(r);
     if (g_pool) { VkDescriptorPool p = g_pool; Retire([p] { vk.DestroyDescriptorPool(D, p, nullptr); }); g_pool = VK_NULL_HANDLE; }
     W = H = 0;
@@ -308,8 +315,8 @@ bool Sized(uint32_t w, uint32_t h) {
         const uint32_t rh = i < g_radN ? (H >> (i + 1) ? H >> (i + 1) : 1) : g_rad[g_radN - 1].h;
         ok = MakeImage(g_rad[i], F, rw, rh, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) && MakeFb(g_rad[i]);
     }
-    const VkDescriptorPoolSize ps{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16 };
-    VkDescriptorPoolCreateInfo pc{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 16, 1, &ps };
+    const VkDescriptorPoolSize ps{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 17 };
+    VkDescriptorPoolCreateInfo pc{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 17, 1, &ps };
     ok = ok && vk.CreateDescriptorPool(D, &pc, nullptr, &g_pool) == VK_SUCCESS;
     if (ok) {
         g_setCopyPoint = MakeSet(g_copy.view, g_point);
@@ -424,6 +431,78 @@ void RectInto(Image& dst, Pipe pipe, VkDescriptorSet set, float u0, float v0, fl
     BeginPass(g_rpTarget, dst.fb, dst.w, dst.h);
     Rect(pipe, set, u0, v0, u1, v1, p0);
     vk.CmdEndRenderPass(C);
+}
+
+// ---------------------------------------------------------------- FSR 1 (AMD FidelityFX, shaders/easu.frag, rcas.frag)
+// UE upscales its low-resolution frame bilinearly in the scene composite. FSR redoes that upscale from the same
+// low-resolution image (vkhook Target::source): EASU into g_fsr at screen size, then RCAS sharpens it onto the frame,
+// replacing UE's result before the other effects and the HUD.
+// UE's view is written into this frame's ring slot set every frame: no cached set outlives a view UE destroys.
+VkDescriptorPool g_srcPool = VK_NULL_HANDLE;
+VkDescriptorSet g_srcSets[kRing];
+
+VkDescriptorSet SourceSet(VkImageView view) {
+    if (!g_srcPool) {
+        const VkDescriptorPoolSize ps{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kRing };
+        VkDescriptorPoolCreateInfo pc{ VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, kRing, 1, &ps };
+        VkDescriptorSetLayout layouts[kRing];
+        for (VkDescriptorSetLayout& l : layouts) l = g_setLayout;
+        VkDescriptorSetAllocateInfo ai{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, VK_NULL_HANDLE, kRing, layouts };
+        if (vk.CreateDescriptorPool(D, &pc, nullptr, &g_srcPool) != VK_SUCCESS) { g_srcPool = VK_NULL_HANDLE; return VK_NULL_HANDLE; }
+        ai.descriptorPool = g_srcPool;
+        if (vk.AllocateDescriptorSets(D, &ai, g_srcSets) != VK_SUCCESS) {
+            vk.DestroyDescriptorPool(D, g_srcPool, nullptr);
+            g_srcPool = VK_NULL_HANDLE;
+            return VK_NULL_HANDLE;
+        }
+    }
+    const VkDescriptorSet set = g_srcSets[g_frame % kRing];
+    const VkDescriptorImageInfo ii{ g_linear, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    VkWriteDescriptorSet w{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+    w.dstSet = set; w.descriptorCount = 1; w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; w.pImageInfo = &ii;
+    vk.UpdateDescriptorSets(D, 1, &w, 0, nullptr);
+    return set;
+}
+
+void FullQuad(Pipe pipe, VkDescriptorSet set, const float c[12]) {
+    vk.CmdBindPipeline(C, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pipe[pipe]);
+    vk.CmdBindDescriptorSets(C, VK_PIPELINE_BIND_POINT_GRAPHICS, g_layout, 0, 1, &set, 0, nullptr);
+    vk.CmdPushConstants(C, g_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 48, c);
+    vk.CmdDraw(C, 4, 1, 0, 0);
+}
+
+std::atomic<unsigned> g_fsrFrames{0};  // for Status
+
+void Fsr(const vkhook::Target& t) {
+    if (!cfg.fsr || !t.source) return;
+    if (!g_fsr.image) {
+        if (!MakeImage(g_fsr, F, W, H, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT) || !MakeFb(g_fsr) ||
+            !(g_setFsr = MakeSet(g_fsr.view, g_point))) {
+            SKY_LOG("vkfx: FSR resources failed (%ux%u)", W, H);
+            FreeImage(g_fsr);
+            return;
+        }
+    }
+    const VkDescriptorSet src = SourceSet(t.source);
+    if (!src) return;
+    static VkExtent2D logged{};
+    if (logged.width != t.sourceExtent.width || logged.height != t.sourceExtent.height) {
+        logged = t.sourceExtent;
+        SKY_LOG("vkfx: FSR from %ux%u to %ux%u", logged.width, logged.height, W, H);
+    }
+    // shortcut: assumes UE's view fills the source texture (probe P8: its size follows the render resolution), else upgrade to the view rect.
+    const float vw = (float)t.sourceExtent.width, vh = (float)t.sourceExtent.height;
+    static const float kSharpness[3] = { 1.0f, 0.5f, 0.2f };  // RCAS stops: 0 is the sharpest
+    const int sharp = cfg.fsrSharpness < 0 ? 0 : cfg.fsrSharpness > 2 ? 2 : cfg.fsrSharpness;
+    const float c[12] = { vw, vh, (float)t.sourceExtent.width, (float)t.sourceExtent.height,
+                          (float)W, (float)H, kSharpness[sharp], 0, 0, 0, 0, 0 };
+    BeginPass(g_rpTarget, g_fsr.fb, W, H);
+    FullQuad(kEasu, src, c);
+    vk.CmdEndRenderPass(C);
+    BeginOnFrame();
+    FullQuad(kRcas, g_setFsr, c);
+    vk.CmdEndRenderPass(C);
+    g_fsrFrames.fetch_add(1);
 }
 
 // ---------------------------------------------------------------- SpeedFX (gta_sa.exe 1.0 US CPostEffects::SpeedFX, 0x7030A0)
@@ -683,6 +762,7 @@ bool Draw(const vkhook::Target& t) {
     g_recorded = false;
     g_frameImage = t.image;
     g_frameLayout = t.layout;
+    Fsr(t);
     WaterDrops(s);
     SpeedFx(s);
     Radiosity(s);
@@ -707,8 +787,8 @@ void ImageGone(VkImage image) {
 void Init() { vkhook::SetCallbacks(&Draw, &ImageGone); }
 
 void Status() {
-    SKY_LOG("vkfx: drawn=%u presents=%u hits=%u unbegun=%u drops=%u size=%ux%u halvings=%d", g_drawn.load(), vkhook::Presents(),
-            vkhook::SceneHits(), vkhook::Unbegun(), g_liveDrops.load(), W, H, g_radN);
+    SKY_LOG("vkfx: drawn=%u presents=%u hits=%u unbegun=%u drops=%u size=%ux%u halvings=%d fsr=%u", g_drawn.load(), vkhook::Presents(),
+            vkhook::SceneHits(), vkhook::Unbegun(), g_liveDrops.load(), W, H, g_radN, g_fsrFrames.load());
 }
 
 const Feature kFeature = {"vkfx", Init, nullptr, true, Status};  // early: the callbacks must exist before UE's first frame

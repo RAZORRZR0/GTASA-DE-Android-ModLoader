@@ -96,6 +96,17 @@ struct Config {
     // [ModernLook] (PC modern.cpp; SSGI/AO/SSR/volumetric fog/lens flare are desktop-renderer only, not on Android)
     float sunStrength = 1.0f;         // SunStrength: x DE's sun base intensity
 
+    // [Graphics] choices, 0 = the game's value (labels in SkyGfx.ini, values in graphics.cpp)
+    int gfxViewDistance = 0;          // ViewDistance
+    int gfxMeshDetail = 0;            // MeshDetail
+    int gfxFoliage = 0;               // Foliage
+    int gfxShadowQuality = 0;         // ShadowQuality
+    int gfxShadowDistance = 0;        // ShadowDistance
+    int gfxAntiAliasing = 0;          // AntiAliasing
+    int gfxTextureFiltering = 0;      // TextureFiltering
+    bool fsr = false;                 // FSR: AMD FSR 1 upscaling of UE's low-resolution frame (vkfx.cpp)
+    int fsrSharpness = 1;             // FSRSharpness: 0 low, 1 medium, 2 high
+
     // [Debug]
     int forceWeather = -1;            // ForceWeather (-1 off, 0..22)
     int blendWeatherB = -1;           // BlendWeatherB (-1 off, 0..22)

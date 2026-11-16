@@ -17,9 +17,9 @@
     - Choice keys (`; N = text` comments) cycle their labels;
     - number keys with a `; range: A..B` comment line are the game's slider row with its number box (Int step 1,
       Float step (B-A)/100), saved when the drag ends; other number keys step by arrows (Int 1, Float 0.1);
-    - string keys are shown read-only, because there is no text input.
+    - string keys open a text dialog (one line, no `;` `#` or line breaks, no spaces at the ends); OK saves them. Arrows do nothing on them.
 - **Live changes:** after saving, ModMenu calls `extern "C" void GTAML_OnConfigChanged()` if the loaded mod exports it. Otherwise the page says "Settings apply after a restart". PropFix and SkyGfx implement it.
-- **Which ini belongs to a mod:** `configs/modmenu.ini` `[Links] mod=File.ini`, or a normalized-name match.
+- **Which ini belongs to a mod:** `configs/modmenu.ini` `[Links] mod=File.ini`, or a normalized-name match. An empty `mod=` gives the mod no settings tab (shipped for `coop` and `loadingmusic`: their settings live elsewhere or need none).
 
 ## How it works
 - **Entry:** on `SetTemplate`, insert into the menu template's parallel arrays (`LeftButtons`, `FunctionToCallOnPress`, `SelectorTabs`) a copy of the options tab class. Each template is patched once.
@@ -42,7 +42,7 @@
 - **Write detector:** while the screen exists, hooks on `UGameterSettings::Set{Bool,Int,Float}Value` log any write to a real setting. None were seen in testing.
 
 ## Limits
-- String keys are read-only; the slider's number box is display only (no keyboard on mobile).
+- String keys take text from a dialog (no keyboard in the page itself); the slider's number box is display only (no keyboard on mobile).
 - Gamepad navigation is untested.
 
 ## For mod authors: live settings
