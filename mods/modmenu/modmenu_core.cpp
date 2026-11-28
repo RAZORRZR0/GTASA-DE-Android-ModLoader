@@ -92,6 +92,13 @@ void ReadComments(const std::vector<std::string>& lines, size_t at, IniKey& k, s
         const std::string& raw = lines[j];
         std::string after = raw.substr(raw.find_first_of(";#") + 1);
         std::string body = Trim(after);
+        if (body.size() > 1 && body[0] == '@') {  // menu tag: "@name value"
+            const size_t sp = body.find(' ');
+            k.tags[body.substr(1, sp == std::string::npos ? std::string::npos : sp - 1)] =
+                sp == std::string::npos ? "" : Trim(body.substr(sp));
+            inLabel = false;
+            continue;
+        }
         mention += body + " ";
         int num = 0;
         std::string text;
@@ -217,6 +224,7 @@ bool IniDoc::Load(const std::string& path) {
 void IniDoc::Parse(const std::string& text) {
     lines_.clear();
     keys_.clear();
+    sections_.clear();
     for (size_t start = 0;;) {
         size_t nl = text.find('\n', start);
         lines_.push_back(text.substr(start, nl == std::string::npos ? std::string::npos : nl - start));
@@ -230,7 +238,13 @@ void IniDoc::Parse(const std::string& text) {
         if (t.empty() || t[0] == ';' || t[0] == '#') continue;
         if (t[0] == '[') {
             size_t close = t.find(']');
-            if (close != std::string::npos) section = Trim(t.substr(1, close - 1));
+            if (close != std::string::npos) {
+                section = Trim(t.substr(1, close - 1));
+                IniKey above;  // the comment block above the header carries the section's tags
+                std::string unused;
+                ReadComments(lines_, i, above, unused);
+                sections_.push_back({section, above.tags});
+            }
             continue;
         }
         size_t eq = ln.find('=');
@@ -266,6 +280,12 @@ std::string IniDoc::Text() const {
 const IniKey* IniDoc::Find(const std::string& id) const {
     for (const IniKey& k : keys_)
         if (k.id == id) return &k;
+    return nullptr;
+}
+
+const IniSection* IniDoc::FindSection(const std::string& name) const {
+    for (const IniSection& s : sections_)
+        if (s.name == name) return &s;
     return nullptr;
 }
 
@@ -415,6 +435,45 @@ std::string FormatNumber(double v, ValueKind kind) {
 // A string key's new value: one line, no ini comment markers, no surrounding blanks (the reader trims them).
 bool IsSafeText(const std::string& value) {
     return value.find_first_of("\r\n;#") == std::string::npos && Trim(value) == value;
+}
+
+std::string ShownDescription(const std::string& description) {
+    std::string d = description, lower = description;
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return (char)tolower(c); });
+    const size_t at = lower.find("range:");
+    if (at != std::string::npos) {
+        const size_t dots = d.find("..", at);
+        const size_t end = dots == std::string::npos ? std::string::npos : d.find(' ', dots);
+        d.erase(at, end == std::string::npos ? std::string::npos : end - at);
+    }
+    std::string out;
+    for (char c : d)
+        if (!(c == ' ' && (out.empty() || out.back() == ' '))) out += c;
+    return Trim(out);
+}
+
+std::vector<std::string> WrapText(const std::string& text, size_t width) {
+    std::vector<std::string> lines;
+    std::string line;
+    for (size_t i = 0; i < text.size();) {
+        size_t j = text.find(' ', i);
+        if (j == std::string::npos) j = text.size();
+        const std::string word = text.substr(i, j - i);
+        i = j + 1;
+        if (word.empty()) continue;
+        if (!line.empty() && line.size() + 1 + word.size() > width) {
+            lines.push_back(line);
+            line.clear();
+        }
+        line += (line.empty() ? "" : " ") + word;
+    }
+    if (!line.empty()) lines.push_back(line);
+    return lines;
+}
+
+std::string WithUnit(const std::string& value, const std::string& unit) {
+    if (unit.empty()) return value;
+    return value + (unit == "%" || unit == "x" ? "" : " ") + unit;
 }
 
 }  // namespace modmenu

@@ -50,9 +50,17 @@ struct IniKey {
     std::string value;         // raw value text, without surrounding blanks
     std::string description;   // comment block above the key, without the "N = ..." label lines
     std::vector<Label> labels; // every "N = text" comment line of that block, in order
+    // Menu tags: "; @name value" comment lines of that block (not in description): @label, @unit, @action.
+    std::map<std::string, std::string> tags;
     ValueKind kind = ValueKind::String;
     // Position of the value text on its line. Set() rewrites exactly this range.
     size_t line = 0, valueBegin = 0, valueEnd = 0;
+};
+
+// A [Section] line and the menu tags in the comment block directly above it: @label, @collapsed, @advanced.
+struct IniSection {
+    std::string name;
+    std::map<std::string, std::string> tags;
 };
 
 class IniDoc {
@@ -63,6 +71,8 @@ public:
     std::string Text() const;
     const std::vector<IniKey>& Keys() const { return keys_; }
     const IniKey* Find(const std::string& id) const;
+    const std::vector<IniSection>& Sections() const { return sections_; }
+    const IniSection* FindSection(const std::string& name) const;
     // Replaces only the value text of key id. False if no such key or value has a line break.
     bool Set(const std::string& id, const std::string& value);
     // Atomic write back to the path given to Load().
@@ -72,6 +82,7 @@ private:
     std::string path_;
     std::vector<std::string> lines_;
     std::vector<IniKey> keys_;
+    std::vector<IniSection> sections_;
 };
 
 // ---- Links -------------------------------------------------------------------
@@ -107,5 +118,11 @@ bool ParseRange(const std::string& description, double& lo, double& hi);
 std::string FormatNumber(double v, ValueKind kind);
 // Text a string key can take (see IsSafeText in modmenu_core.cpp).
 bool IsSafeText(const std::string& value);
+// A key's description as the menu shows it: the "range: A..B" part removed.
+std::string ShownDescription(const std::string& description);
+// text split at spaces into lines of at most width characters (a longer word gets a line of its own).
+std::vector<std::string> WrapText(const std::string& text, size_t width);
+// value with the key's @unit: "%" and "x" attach ("50%", "1.5x"), other units after a space ("30 s").
+std::string WithUnit(const std::string& value, const std::string& unit);
 
 }  // namespace modmenu

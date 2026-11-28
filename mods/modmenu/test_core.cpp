@@ -194,9 +194,10 @@ static void TestLinks(const std::string& src) {
     CHECK(shipped.Load(kShippedLinks));
     auto sm = ParseLinks(shipped);
     CHECK(sm.count("propfix") && sm["propfix"] == "GTA_Prop_Fix.ini");
-    // and gives coop and loadingmusic no tab, though coop.ini / LoadingMusic.ini match their names
+    // gives coop no page though coop.ini matches its name, links rubbish to Rubbish-DE.ini, and finds LoadingMusic.ini by name
     CHECK(FindIni("libcoop", {"coop.ini", "SkyGfx.ini"}, sm).empty());
-    CHECK(FindIni("loadingmusic", {"LoadingMusic.ini"}, sm).empty());
+    CHECK(FindIni("loadingmusic", {"LoadingMusic.ini"}, sm) == "LoadingMusic.ini");
+    CHECK(FindIni("rubbish", {"Rubbish-DE.ini"}, sm) == "Rubbish-DE.ini");
     CHECK(FindIni("skygfx", {"coop.ini", "SkyGfx.ini"}, sm) == "SkyGfx.ini");
 
     RemoveDir(dir);
@@ -228,6 +229,46 @@ static void TestActionKey() {
     RemoveDir(dir);
 }
 
+static void TestTags() {
+    IniDoc doc;
+    doc.Parse(
+        "[General]\n"
+        "; Draws more.\n"
+        "; @label Draw distance\n"
+        "; @unit m\n"
+        "; range: 0..2\n"
+        "Dist=1.0\n"
+        "; Tap to save.\n"
+        "; @action Save\n"
+        "SaveNow=0\n"
+        "; @collapsed\n"
+        "; @advanced\n"
+        "[Debug]\n"
+        "Log=0\n");
+    const IniKey* d = doc.Find("General.Dist");
+    CHECK(d && d->tags.count("label") && d->tags.at("label") == "Draw distance" && d->tags.at("unit") == "m");
+    CHECK(d && ShownDescription(d->description) == "Draws more.");
+    CHECK(d && d->kind == ValueKind::Float);
+    double lo = 0, hi = 0;
+    CHECK(d && ParseRange(d->description, lo, hi) && hi == 2);
+    const IniKey* s = doc.Find("General.SaveNow");
+    CHECK(s && s->tags.count("action") && s->tags.at("action") == "Save" && s->kind == ValueKind::Bool);
+    CHECK(s && s->description == "Tap to save.");
+    CHECK(doc.Sections().size() == 2);
+    const IniSection* g = doc.FindSection("General");
+    const IniSection* dbg = doc.FindSection("Debug");
+    CHECK(g && g->tags.empty());
+    CHECK(dbg && dbg->tags.count("collapsed") && dbg->tags.count("advanced") && dbg->tags.at("advanced").empty());
+    CHECK(doc.Text().find("; @label Draw distance") != std::string::npos);  // tags stay in the file
+    CHECK(ShownDescription("Strength. range: 0..10 (soft)") == "Strength. (soft)");
+    CHECK(ShownDescription("No range") == "No range");
+    std::vector<std::string> w = WrapText("aaa bb cc dddddddd e", 6);
+    CHECK(w.size() == 4 && w[0] == "aaa bb" && w[1] == "cc" && w[2] == "dddddddd" && w[3] == "e");
+    CHECK(WrapText("", 5).empty());
+    CHECK(WithUnit("50", "%") == "50%" && WithUnit("1.5", "x") == "1.5x" && WithUnit("30", "s") == "30 s");
+    CHECK(WithUnit("3", "") == "3");
+}
+
 int main(int argc, char** argv) {
     std::string src;
     const char* path = argc > 1 ? argv[1] : kPropfixIni;
@@ -239,6 +280,7 @@ int main(int argc, char** argv) {
     TestMods();
     TestLinks(src);
     TestActionKey();
+    TestTags();
     // Number stepping.
     CHECK(StepNumber("60", ValueKind::Int, 1) == "61");
     CHECK(StepNumber("0", ValueKind::Int, -1) == "0");

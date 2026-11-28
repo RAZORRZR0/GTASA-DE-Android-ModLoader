@@ -11,8 +11,11 @@
 #include <algorithm>
 #include <atomic>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
+#include <android/asset_manager.h>
+#include <android/asset_manager_jni.h>
 #include <android/log.h>
 #include <mod/amlmod.h>
 #include "../../sdk/gtade.h"
@@ -26,7 +29,7 @@ NEEDGAME(com.rockstargames.gtasa.de)
 template <class T> static inline bool Rd(const void* p, T& out) { return gtade::SafeRead(p, &out, sizeof(T)); }
 
 namespace UE {  // docs/reflection_layout.md
-constexpr size_t Obj_Class = 0x10, Obj_Name = 0x18, Obj_Outer = 0x20, Struct_Super = 0x40;
+constexpr size_t Obj_Class = 0x10, Obj_Name = 0x18, Obj_Outer = 0x20, Struct_Super = 0x40, Struct_ChildProps = 0x50;
 constexpr size_t Prop_ElemSize = 0x38, Prop_Offset = 0x4C, Prop_Inner = 0x78;
 }
 
@@ -56,11 +59,11 @@ static Malloc_Fn g_malloc;
 static Realloc_Fn g_realloc;
 
 enum NameId { N_SetTemplate, N_InteractedButton, N_Construct, N_Destruct, N_FinalCheck, N_Tick, N_OnSlotClicked,
-              N_UpdateSettings, N_NextSel, N_PrevSel, N_InteractedSel, N_TabUsed, N_COUNT };
+              N_UpdateSettings, N_NextSel, N_PrevSel, N_InteractedSel, N_TabUsed, N_UpdateTextColor, N_COUNT };
 static const char* const kNames[N_COUNT] = {"SetTemplate", "InteractedButton", "Construct", "Destruct",
                                             "On Option Changed Final Check", "Tick", "OnSlotClicked",
                                             "UpdateSettings", "NextSelection", "PreviousSelection",
-                                            "InteractedWithSelectionSlot", "TabUsed"};
+                                            "InteractedWithSelectionSlot", "TabUsed", "UpdateTextColor"};
 static FNameRaw g_name[N_COUNT];
 
 static const char kModsLabel[] = "mods";
@@ -236,19 +239,46 @@ static modmenu::ModList g_mods;
 static std::vector<modmenu::IniDoc> g_docs;  // ini of the open mod page (0 or 1 entries)
 
 enum class RowKind { Selection, Message, Slider };
-enum class Act { None, OpenMod, ToggleMod, IniKey, IniText };
+enum class Act { None, OpenMod, ToggleMod, IniKey, IniText, Back, Section, Advanced, Reset, Action };
+enum class Style { Normal, Header, Button, Info };  // Header/Button: arrows hidden; Info: dim explanation text
 struct Row {
     void* obj;
     RowKind kind;
     Act act;
     size_t mod;         // ModList index (OpenMod/ToggleMod)
-    std::string key;    // ini key id (IniKey)
+    std::string key;    // ini key id (IniKey/IniText/Action), section name (Section)
     std::string label, value;
     bool dirty;         // texts are applied on the next Tick, after the game's own init has run
     float num;          // Slider: shown value (saved to the ini when a drag ends or the number is typed)
     float lo, hi, step; // Slider: range applied to MainSlider
+    Style style = Style::Normal;
+    int64_t until = 0;  // Button: value shows a confirmation until then (ms), then `restore` again
+    std::string restore;
 };
 static std::vector<Row> g_rows;
+
+// What the player opened on each mod's page this session: sections toggled from their default, settings whose
+// explanation is shown, and whether advanced sections are shown.
+struct PageState {
+    std::set<std::string> toggled, info;
+    bool advanced = false;
+};
+static std::map<std::string, PageState> g_pages;  // by mod name
+static bool g_keepScroll;                         // the next Build keeps the scroll position (a change in place)
+static float g_scrollTo;
+static int g_scrollTicks;                         // re-applied on a few Ticks: the new rows have no layout yet
+constexpr size_t kWrap = 54;                      // explanation characters per line (fits the list at its font)
+
+static int64_t NowMs() {
+    timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static std::string TagOf(const std::map<std::string, std::string>& tags, const char* name) {
+    auto it = tags.find(name);
+    return it == tags.end() ? "" : it->second;
+}
 
 static Row* FindRow(const void* obj) {
     for (Row& r : g_rows) if (r.obj == obj) return &r;
@@ -314,6 +344,103 @@ static void SetVisible(void* w, bool on) {
     CallFn(w, "SetVisibility", &v, 1);
 }
 
+static void Hide(void* w) {  // ESlateVisibility::Hidden: keeps its space, so values stay aligned with other rows
+    uint8_t v = 2;
+    if (w) CallFn(w, "SetVisibility", &v, 1);
+}
+
+// First parameter of a UFunction (its ChildProperties, docs/reflection_layout.md): offset and size, false if none.
+static bool FirstParm(void* fn, int32_t& off, int32_t& size) {
+    uint8_t* f = nullptr;
+    return fn && Rd((uint8_t*)fn + UE::Struct_ChildProps, f) && f && Rd(f + UE::Prop_Offset, off) &&
+           Rd(f + UE::Prop_ElemSize, size);
+}
+
+
+// ---- Styling ------------------------------------------------------------------------
+struct LinearColor { float r, g, b, a; };
+// Linear values of the classic SA menu blue (172, 203, 241), a dim grey for explanations and a header background.
+constexpr LinearColor kAccent = {0.41f, 0.60f, 0.88f, 1}, kDim = {0.42f, 0.42f, 0.38f, 1},
+                      kHeaderBg = {0.03f, 0.045f, 0.075f, 0.95f};
+
+// A TextBlock's colour: SetColorAndOpacity(FSlateColor), whose first 16 bytes are the colour (UseColor_Specified = 0).
+static void SetTextColor(void* textBlock, const LinearColor& c) {
+    if (!textBlock) return;
+    uint8_t slate[40] = {};
+    memcpy(slate, &c, sizeof c);
+    CallFn(textBlock, "SetColorAndOpacity", slate, sizeof slate);
+}
+
+// The colour in a row's FSlateColor property (TextColor, NormalBGColor), which the row's own refreshes reuse.
+static void SetColorProp(void* obj, const char* prop, const LinearColor& c) {
+    uint8_t* p = FindProp(obj, prop);
+    int32_t off = 0;
+    if (p && Rd(p + UE::Prop_Offset, off)) memcpy((uint8_t*)obj + off, &c, sizeof c);
+}
+
+// Row background: NormalBGColor for later refreshes, and SetBackgroundColor now when its parameter is a colour.
+static void SetRowBackground(void* row, const LinearColor& c) {
+    SetColorProp(row, "NormalBGColor", c);
+    void* fn = FindFn(row, "SetBackgroundColor");
+    int32_t off = 0, size = 0;
+    if (!FirstParm(fn, off, size) || (size != 16 && size != 40) || off < 0 || off + size > 256) return;
+    alignas(16) uint8_t parms[256] = {};
+    memcpy(parms + off, &c, sizeof c);
+    o_ProcessEvent(row, fn, parms);
+}
+
+// ---- Scroll position of the list (kept when a page is rebuilt in place) ---------------
+static void* ScrollBox() { return g_list ? PtrProp(g_list, "MainScrollBox") : nullptr; }
+static float GetScroll() {
+    void* sb = ScrollBox();
+    void* fn = sb ? FindFn(sb, "GetScrollOffset") : nullptr;
+    int32_t off = 0, size = 0;
+    if (!FirstParm(fn, off, size) || size != 4 || off < 0 || off > 252) return 0;
+    alignas(16) uint8_t parms[256] = {};
+    o_ProcessEvent(sb, fn, parms);
+    float v = 0;
+    memcpy(&v, parms + off, 4);
+    return v;
+}
+static void SetScroll(float v) {
+    if (void* sb = ScrollBox()) CallFn(sb, "SetScrollOffset", &v, sizeof v);
+}
+
+// ---- Default settings: the patch's copy in the APK (assets/gtade/configs), else configs/defaults/ ----
+static AAssetManager* Assets() {
+    static AAssetManager* mgr;
+    static bool tried;
+    if (tried) return mgr;
+    tried = true;
+    JNIEnv* env = aml->GetJNIEnvironment();
+    jobject ctx = aml->GetCurrentContext();
+    if (!env || !ctx) return nullptr;
+    jclass cls = env->GetObjectClass(ctx);
+    jmethodID get = env->GetMethodID(cls, "getAssets", "()Landroid/content/res/AssetManager;");
+    jobject am = get ? env->CallObjectMethod(ctx, get) : nullptr;
+    if (env->ExceptionCheck() || !am) { env->ExceptionClear(); LOG("assets: no AssetManager"); return nullptr; }
+    mgr = AAssetManager_fromJava(env, env->NewGlobalRef(am));  // global ref: the manager lives as long as we use it
+    return mgr;
+}
+
+static bool ReadAsset(const std::string& path, std::string& out) {
+    AAssetManager* mgr = Assets();
+    AAsset* a = mgr ? AAssetManager_open(mgr, path.c_str(), AASSET_MODE_BUFFER) : nullptr;
+    if (!a) return false;
+    const off_t n = AAsset_getLength(a);
+    out.resize(n > 0 ? (size_t)n : 0);
+    const bool ok = n >= 0 && AAsset_read(a, &out[0], out.size()) == (int)out.size();
+    AAsset_close(a);
+    return ok;
+}
+
+static bool LoadDefaults(const std::string& ini, modmenu::IniDoc& out) {
+    std::string text;
+    if (!ReadAsset("gtade/configs/" + ini, text) && !modmenu::ReadFile(g_cfgDir + "/defaults/" + ini, text)) return false;
+    out.Parse(text);
+    return true;
+}
+
 static int32_t ParmOffset(void* fn, const char* name) {
     FNameRaw nm = {0, 0};
     g_FNameCtor(&nm, name, 0);
@@ -329,10 +456,28 @@ static std::string KeyValueText(const modmenu::IniKey& k) {
     if (k.kind == modmenu::ValueKind::Bool) return k.value == "1" ? "On" : "Off";
     if (k.kind == modmenu::ValueKind::Choice)
         for (const modmenu::Label& l : k.labels) if (std::to_string(l.value) == k.value) return l.text;
+    if (k.kind == modmenu::ValueKind::Int || k.kind == modmenu::ValueKind::Float)
+        return modmenu::WithUnit(k.value, TagOf(k.tags, "unit"));
     return k.value;
 }
 
-static std::string ModState(size_t i) { return g_mods.At(i).enabled ? "On" : "Off"; }
+static std::string KeyLabel(const modmenu::IniKey& k) {
+    const std::string l = TagOf(k.tags, "label");
+    return l.empty() ? modmenu::Humanize(k.key) : l;
+}
+
+// True if AML loaded the mod at this launch (its library is in the process).
+static bool IsLoaded(size_t m) {
+    void* h = dlopen(("lib" + g_mods.At(m).name + ".so").c_str(), RTLD_NOW | RTLD_NOLOAD);
+    if (h) dlclose(h);  // drops the reference NOLOAD added
+    return h != nullptr;
+}
+
+// On/Off, plus "(restart)" while the file state differs from what is loaded.
+static std::string ModState(size_t i) {
+    const bool on = g_mods.At(i).enabled;
+    return std::string(on ? "On" : "Off") + (on != IsLoaded(i) ? " (restart)" : "");
+}
 
 // The mod's ini file name ("" if none): modmenu.ini [Links] first, else a normalized-name match.
 static std::string IniFor(size_t m) {
@@ -344,12 +489,21 @@ static std::string IniFor(size_t m) {
 
 static std::string ModTitle(size_t m) { return modmenu::ModTitle(g_mods.At(m).name, IniFor(m)); }
 
-// Mods that get a sub-tab: those with a settings ini (a tab without settings only wastes one of kModTabs slots).
-static std::vector<size_t> TabMods() {
-    std::vector<size_t> out;
-    for (size_t m = 0; m < g_mods.Count() && out.size() < (size_t)kModTabs; ++m)
-        if (!IniFor(m).empty()) out.push_back(m);
-    return out;
+// Mods that get a sub-tab: the kModTabs with the most settings, in list order. Every mod's page is also reached
+// by tapping it in the mod list, so the tabs are shortcuts. Picked when the screen opens (FixTabs).
+static std::vector<size_t> g_tabMods;
+static void PickTabMods() {
+    std::vector<std::pair<size_t, size_t>> bySize;  // (settings, mod)
+    for (size_t m = 0; m < g_mods.Count(); ++m) {
+        const std::string ini = IniFor(m);
+        modmenu::IniDoc d;
+        if (!ini.empty() && d.Load(g_cfgDir + "/" + ini)) bySize.push_back({d.Keys().size(), m});
+    }
+    std::stable_sort(bySize.begin(), bySize.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    if (bySize.size() > (size_t)kModTabs) bySize.resize(kModTabs);
+    g_tabMods.clear();
+    for (const auto& p : bySize) g_tabMods.push_back(p.second);
+    std::sort(g_tabMods.begin(), g_tabMods.end());
 }
 
 // Live settings: a loaded mod may export `extern "C" void GTAML_OnConfigChanged()`; we call it after saving its ini.
@@ -515,10 +669,10 @@ struct SliderSpec { float lo, hi, step, value; };
 // Creates a row of proto's class and adds it with a copy of proto's Options whose PropertyName is the dummy.
 // Slider rows also get UseSlider/UseText (the game's number box) and their range in Options, which the row's
 // InitSlotButton applies to its MainSlider.
-static void AddRow(const Proto& proto, RowKind kind, Act act, size_t mod, const std::string& key,
+static Row* AddRow(const Proto& proto, RowKind kind, Act act, size_t mod, const std::string& key,
                    const std::string& label, const std::string& value, const SliderSpec* slider = nullptr) {
     void* addFn = FindFn(g_list, "AddSlotItem");
-    if (!addFn || !g_wblCreate) return;
+    if (!addFn || !g_wblCreate) return nullptr;
     const int32_t oItem = ParmOffset(addFn, "Slot Item"), oOpts = ParmOffset(addFn, "Options");
     int32_t size = 0;
     Rd((uint8_t*)addFn + 0x58, size);  // UStruct::PropertiesSize
@@ -534,7 +688,7 @@ static void AddRow(const Proto& proto, RowKind kind, Act act, size_t mod, const 
     int32_t oName = structObj ? ParmOffset(structObj, "PropertyName") : -1;
     if (oItem < 0 || oOpts < 0 || oName < 0 || size <= 0 || size > 1024) {
         LOG("AddSlotItem layout unexpected (%d %d %d %d)", oItem, oOpts, oName, size);
-        return;
+        return nullptr;
     }
     alignas(16) uint8_t parms[1024] = {};
     // Shallow copy of a live row's Options; the callee deep-copies it into the new row (Slot.Options = Options).
@@ -544,7 +698,7 @@ static void AddRow(const Proto& proto, RowKind kind, Act act, size_t mod, const 
         const int32_t oUse = ParmOffset(structObj, "UseSlider"), oText = ParmOffset(structObj, "UseText"),
                       oMin = ParmOffset(structObj, "MinSlider"), oMax = ParmOffset(structObj, "MaxSlider"),
                       oStep = ParmOffset(structObj, "StepSizeOverride");
-        if (oUse < 0 || oText < 0 || oMin < 0 || oMax < 0 || oStep < 0) { LOG("slider Options fields missing"); return; }
+        if (oUse < 0 || oText < 0 || oMin < 0 || oMax < 0 || oStep < 0) { LOG("slider Options fields missing"); return nullptr; }
         parms[oOpts + oUse] = 1;
         parms[oOpts + oText] = 1;
         memcpy(parms + oOpts + oMin, &slider->lo, 4);
@@ -553,20 +707,67 @@ static void AddRow(const Proto& proto, RowKind kind, Act act, size_t mod, const 
     }
     g_creating = true;
     void* row = g_wblCreate(g_list, proto.cls, nullptr);
-    if (!row) { g_creating = false; LOG("create row failed"); return; }
+    if (!row) { g_creating = false; LOG("create row failed"); return nullptr; }
     memcpy(parms + oItem, &row, 8);
     o_ProcessEvent(g_list, addFn, parms);  // SettingsObject stays null
     g_creating = false;
     const SliderSpec s = slider ? *slider : SliderSpec{0, 0, 0, 0};
     g_rows.push_back(Row{row, kind, act, mod, key, label, value, true, s.value, s.lo, s.hi, s.step});
+    return &g_rows.back();
+}
+
+// Text colours of a styled row. Also re-run after the row's own UpdateTextColor (hover, selection), which resets them.
+static void ApplyTextColors(const Row& r) {
+    switch (r.style) {
+    case Style::Normal:
+        return;
+    case Style::Header:
+        SetTextColor(PtrProp(r.obj, "OptionNameText"), kAccent);
+        [[fallthrough]];
+    case Style::Button:
+        SetTextColor(PtrProp(r.obj, "SelectionText"), kAccent);
+        return;
+    case Style::Info:
+        SetTextColor(PtrProp(r.obj, "OptionNameText"), kDim);
+        return;
+    }
+}
+
+// Header: accent text on its own background, no arrows. Button: no arrows, accent value. Info: dim text across the
+// whole row (a message row otherwise gives its text half the width and shrinks longer lines).
+// Signatures (read on device from each UFunction's parameter list): SetBackgroundColor(FSlateColor InColor), SetJustLeftMessage(bool),
+// TextBlock.SetColorAndOpacity(FSlateColor); UpdateBGColor/UpdateTextColor take no parameters.
+static void ApplyStyle(Row& r) {
+    switch (r.style) {
+    case Style::Normal:
+        return;
+    case Style::Header:
+        SetColorProp(r.obj, "TextColor", kAccent);
+        // An open section gets the bar; closed ones keep the list's stripes, so a run of them stays readable.
+        if (r.act == Act::Section && r.value == "Hide") SetRowBackground(r.obj, kHeaderBg);
+        [[fallthrough]];
+    case Style::Button:
+        Hide(PtrProp(r.obj, "BackButton"));
+        Hide(PtrProp(r.obj, "ForwardButton"));
+        break;
+    case Style::Info: {
+        SetColorProp(r.obj, "TextColor", kDim);
+        const bool justLeft = true;
+        if (FindFn(r.obj, "SetJustLeftMessage")) CallFn(r.obj, "SetJustLeftMessage", &justLeft, 1);
+        break;
+    }
+    }
+    ApplyTextColors(r);
 }
 
 static void Render(Row& r) {
     if (r.kind == RowKind::Message) {
         CallText(r.obj, "OverrideMainText", r.label);
         CallText(r.obj, "OverrideAltText", r.value);
+        ApplyStyle(r);
         return;
     }
+    ApplyStyle(r);
     SetTextProp(r.obj, "OptionNameText", r.label);
     if (r.kind == RowKind::Slider) {  // display only: UpdateSlider/UpdateText do not write settings
         if (void* ms = PtrProp(r.obj, "MainSlider")) {  // Options.Min/MaxSlider did not reach it (seen: 0..1)
@@ -598,20 +799,34 @@ static void Build() {
     for (void* r : g_origRows) consider(r);
     if (!sel.cls || !msg.cls) { LOG("no row prototypes yet"); return; }
     const Proto sld = {sliderCls, sel.options};
+    const float scroll = g_keepScroll ? GetScroll() : 0;
 
     CallFn(g_list, "ClearSlotList", nullptr, 0);
     std::vector<Row> old;
     old.swap(g_rows);  // the old rows stay alive until GC; protos above point into them for this call
     g_origRows.clear();
 
+    auto message = [&](const std::string& text, Style style = Style::Normal) {
+        if (Row* r = AddRow(msg, RowKind::Message, Act::None, 0, "", text, "")) r->style = style;
+    };
+    auto button = [&](Act act, size_t mod, const std::string& key, const std::string& label, const std::string& value,
+                      Style style = Style::Button) {
+        if (Row* r = AddRow(sel, RowKind::Selection, act, mod, key, label, value)) {
+            r->style = style;
+            r->restore = value;
+        }
+    };
+
     g_mods.Scan(g_modsDir);
     if (g_view >= (int)g_mods.Count()) g_view = -1;
     if (g_view < 0) {
         for (size_t i = 0; i < g_mods.Count(); ++i)
             AddRow(sel, RowKind::Selection, Act::OpenMod, i, "", ModTitle(i), ModState(i));
-        AddRow(msg, RowKind::Message, Act::None, 0, "", "Turning a mod on or off applies after a restart", "");
+        message("Tap a mod to open its settings", Style::Info);
+        message("The arrows turn a mod on or off after a restart", Style::Info);
     } else {
         const size_t m = (size_t)g_view;
+        button(Act::Back, m, "", "< All mods", "");
         AddRow(sel, RowKind::Selection, Act::ToggleMod, m, "", "Load at Game Start", ModState(m));
         g_docs.clear();
         const std::string ini = IniFor(m);
@@ -620,33 +835,92 @@ static void Build() {
             if (!g_docs[0].Load(g_cfgDir + "/" + ini)) { LOG("could not read %s", ini.c_str()); g_docs.clear(); }
         }
         if (g_docs.empty()) {
-            AddRow(msg, RowKind::Message, Act::None, 0, "", "No settings file", "");
+            message("This mod has no settings", Style::Info);
         } else {
-            if (!LiveHook(m)) AddRow(msg, RowKind::Message, Act::None, 0, "", "Settings apply after a restart", "");
+            const modmenu::IniDoc& doc = g_docs[0];
+            PageState& ps = g_pages[g_mods.At(m).name];
+            if (!LiveHook(m)) message("Changes here apply after a restart", Style::Info);
+            bool anyInfo = false, anyAdvanced = false;
+            for (const modmenu::IniKey& k : doc.Keys())
+                anyInfo |= !k.tags.count("action") && !modmenu::ShownDescription(k.description).empty();
+            if (anyInfo) message("Tap a setting's name to see what it does", Style::Info);
             std::string section = "\x01";
-            for (const modmenu::IniKey& k : g_docs[0].Keys()) {
+            bool open = true, hidden = false;
+            for (const modmenu::IniKey& k : doc.Keys()) {
                 if (k.section != section) {
                     section = k.section;
-                    if (!section.empty()) AddRow(msg, RowKind::Message, Act::None, m, "", modmenu::Humanize(section), "");
+                    const modmenu::IniSection* s = doc.FindSection(section);
+                    const bool advanced = s && s->tags.count("advanced");
+                    anyAdvanced |= advanced;
+                    hidden = advanced && !ps.advanced;
+                    open = !(s && s->tags.count("collapsed")) != (ps.toggled.count(section) > 0);
+                    if (!section.empty() && !hidden) {
+                        std::string title = s ? TagOf(s->tags, "label") : "";
+                        if (title.empty()) title = modmenu::Humanize(section);
+                        std::transform(title.begin(), title.end(), title.begin(), ::toupper);
+                        button(Act::Section, m, section, title, open ? "Hide" : "Show", Style::Header);
+                    }
                 }
-                const std::string label = modmenu::Humanize(k.key);
+                if (hidden || !open) continue;
+                const std::string label = KeyLabel(k), unit = TagOf(k.tags, "unit");
                 double lo, hi;
                 const bool number = k.kind == modmenu::ValueKind::Int || k.kind == modmenu::ValueKind::Float;
-                if (number && sld.cls && modmenu::ParseRange(k.description, lo, hi)) {
+                if (k.tags.count("action")) {
+                    const std::string verb = TagOf(k.tags, "action");
+                    button(Act::Action, m, k.id, label, verb.empty() ? "Run" : verb);
+                    continue;  // its explanation is what the tap does
+                } else if (number && sld.cls && modmenu::ParseRange(k.description, lo, hi)) {
                     const bool isInt = k.kind == modmenu::ValueKind::Int;
                     const float v = (float)std::min(hi, std::max(lo, strtod(k.value.c_str(), nullptr)));
                     const SliderSpec s{(float)lo, (float)hi, isInt ? 1.0f : (float)(hi - lo) / 100.0f, v};
-                    AddRow(sld, RowKind::Slider, Act::IniKey, m, k.id, label, k.value, &s);
+                    AddRow(sld, RowKind::Slider, Act::IniKey, m, k.id, unit.empty() ? label : label + " (" + unit + ")",
+                           k.value, &s);
                 } else if (number || k.kind == modmenu::ValueKind::Bool ||
                            (k.kind == modmenu::ValueKind::Choice && !k.labels.empty())) {
                     AddRow(sel, RowKind::Selection, Act::IniKey, m, k.id, label, KeyValueText(k));
                 } else {
                     AddRow(sel, RowKind::Selection, Act::IniText, m, k.id, label, k.value);  // strings: edited in the text dialog
                 }
+                if (ps.info.count(k.id))
+                    for (const std::string& line : modmenu::WrapText(modmenu::ShownDescription(k.description), kWrap))
+                        message(line, Style::Info);
             }
+            if (anyAdvanced)
+                AddRow(sel, RowKind::Selection, Act::Advanced, m, "", "Advanced settings", ps.advanced ? "Shown" : "Hidden");
+            modmenu::IniDoc defaults;
+            if (LoadDefaults(ini, defaults)) button(Act::Reset, m, "", "Reset to defaults", "Reset");
         }
     }
+    SetScroll(scroll);  // 0 on a new page: the list keeps its offset across ClearSlotList
+    g_scrollTo = scroll;
+    g_scrollTicks = 3;
+    g_keepScroll = false;
     LOG("view %d: %zu rows", g_view, g_rows.size());
+}
+
+// Rebuilds the current page on the next Tick, keeping the scroll position.
+static void RebuildInPlace() {
+    g_keepScroll = true;
+    g_needBuild = true;
+}
+
+// Sets every setting that differs from the mod's defaults back (taps like Save now are left alone).
+static void ResetToDefaults(size_t mod) {
+    if (g_docs.empty()) return;
+    modmenu::IniDoc& doc = g_docs[0];
+    modmenu::IniDoc defaults;
+    if (!LoadDefaults(IniFor(mod), defaults)) return;
+    int changed = 0;
+    for (const modmenu::IniKey& d : defaults.Keys()) {
+        const modmenu::IniKey* k = doc.Find(d.id);
+        if (k && !d.tags.count("action") && k->value != d.value && doc.Set(d.id, d.value)) ++changed;
+    }
+    if (changed && !doc.Save()) { LOG("could not save reset of %s", g_mods.At(mod).name.c_str()); return; }
+    if (changed) if (ConfigChanged_Fn fn = LiveHook(mod)) fn();
+    char toast[96];
+    snprintf(toast, sizeof toast, changed ? "%d settings reset" : "Already at the defaults", changed);
+    aml->ShowToast(false, toast);
+    LOG("reset %s: %d keys", g_mods.At(mod).name.c_str(), changed);
 }
 
 // Sub-tab headers: "mods", then the first kModTabs mods with settings, by title; unused buttons hidden. Children of
@@ -658,7 +932,8 @@ static void FixTabs() {
     TArrayRaw slots = {};
     if (!sp || !Rd(sp + UE::Prop_Offset, off) || !Rd((uint8_t*)box + off, slots) || slots.num < 1) return;
     g_mods.Scan(g_modsDir);
-    const std::vector<size_t> tabMods = TabMods();
+    PickTabMods();
+    const std::vector<size_t>& tabMods = g_tabMods;
     for (int i = 0; i < slots.num && i < 16; ++i) {
         void* slot = nullptr;
         void* btn = Rd(slots.data + i * 8, slot) ? PtrProp(slot, "Content") : nullptr;
@@ -685,25 +960,77 @@ static void OnTabUsed(int32_t tab) {
     }
     if (tab == g_tabSel || tab < 0 || tab > kModTabs) return;
     g_tabSel = tab;
-    const std::vector<size_t> tabMods = TabMods();
-    g_view = tab == 0 || (size_t)(tab - 1) >= tabMods.size() ? -1 : (int)tabMods[tab - 1];
+    g_view = tab == 0 || (size_t)(tab - 1) >= g_tabMods.size() ? -1 : (int)g_tabMods[tab - 1];
     g_needBuild = true;
 }
 
+static bool HasInfo(const std::string& id) {
+    const modmenu::IniKey* k = g_docs.empty() ? nullptr : g_docs[0].Find(id);
+    return k && !modmenu::ShownDescription(k->description).empty();
+}
+
 static void Activate(Row& r, int dir) {  // dir: +1 next / -1 previous / 0 body tap
-    if (r.kind == RowKind::Slider) return;  // sliders change by dragging or typing (OnSliderEvent)
+    // A page opened from the list or Back leaves the tab highlight where it was: -1 lets any tab tap switch.
     switch (r.act) {
     case Act::OpenMod:
-        // Tapping a listed mod used to jump to its tab, which could land on the game's Options page; settings
-        // are reached through the sub-tabs, so a tap does nothing and the arrows toggle the mod.
-        if (dir == 0) return;
+        if (dir == 0) {  // body: open the mod's page; the arrows toggle the mod
+            g_view = (int)r.mod;
+            g_tabSel = -1;
+            g_needBuild = true;
+            return;
+        }
         [[fallthrough]];
     case Act::ToggleMod:
+        if (r.kind == RowKind::Slider) return;
         if (!g_mods.SetEnabled(r.mod, !g_mods.At(r.mod).enabled)) LOG("could not toggle %s", g_mods.At(r.mod).name.c_str());
         r.value = ModState(r.mod);
         LOG("mod %s -> %s", g_mods.At(r.mod).name.c_str(), ModState(r.mod).c_str());
         break;
+    case Act::Back:
+        g_view = -1;
+        g_tabSel = -1;
+        g_needBuild = true;
+        return;
+    case Act::Section: {
+        std::set<std::string>& t = g_pages[g_mods.At(r.mod).name].toggled;
+        if (!t.erase(r.key)) t.insert(r.key);
+        RebuildInPlace();
+        return;
+    }
+    case Act::Advanced: {
+        bool& a = g_pages[g_mods.At(r.mod).name].advanced;
+        a = !a;
+        RebuildInPlace();
+        return;
+    }
+    case Act::Reset:
+        if (r.until > NowMs()) {  // second tap within the confirmation time
+            r.until = 0;
+            ResetToDefaults(r.mod);
+            RebuildInPlace();
+            return;
+        }
+        r.value = "Tap again to reset";
+        r.until = NowMs() + 3000;
+        break;
+    case Act::Action: {  // any change of the value is the mod's cue to act once
+        const modmenu::IniKey* k = g_docs.empty() ? nullptr : g_docs[0].Find(r.key);
+        if (!k) return;
+        if (!g_docs[0].Set(r.key, k->value == "0" ? "1" : "0") || !g_docs[0].Save()) { LOG("could not save %s", r.key.c_str()); return; }
+        if (ConfigChanged_Fn fn = LiveHook(r.mod)) fn();
+        r.value = "OK";
+        r.until = NowMs() + 1500;
+        LOG("%s tapped", r.key.c_str());
+        break;
+    }
     case Act::IniKey:
+        if (dir == 0 && HasInfo(r.key)) {  // the name: show or hide its explanation
+            std::set<std::string>& info = g_pages[g_mods.At(r.mod).name].info;
+            if (!info.erase(r.key)) info.insert(r.key);
+            RebuildInPlace();
+            return;
+        }
+        if (r.kind == RowKind::Slider) return;  // sliders change by dragging or typing (OnSliderEvent)
         StepKey(r.key, dir ? dir : 1, r.mod);
         if (const modmenu::IniKey* k = g_docs.empty() ? nullptr : g_docs[0].Find(r.key)) r.value = KeyValueText(*k);
         LOG("%s -> %s", r.key.c_str(), r.value.c_str());
@@ -830,9 +1157,8 @@ static bool Observe(void* obj, void* func, void* parms) {
         // One tap fires both OnSlotClicked and the button's BndEvt click: act once per tap.
         static void* lastRow;
         static int64_t lastMs;
-        timespec ts;
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        const int64_t now = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+        // Seen on device: a body tap fires the SlotButton click then OnSlotClicked (both 0); arrows fire only their own.
+        const int64_t now = NowMs();
         if (!(obj == lastRow && now - lastMs < 150)) Activate(*r, dir);
         lastRow = obj;
         lastMs = now;
@@ -850,6 +1176,10 @@ static void AfterCall(void* obj, void* func) {
         g_pendingTab = -1;
         return;
     }
+    if (Is(fn, N_UpdateTextColor)) {
+        if (const Row* r = FindRow(obj)) ApplyTextColors(*r);
+        return;
+    }
     if (Is(fn, N_Construct)) {
         char cn[128];
         NameStr(ClassOf(obj), cn, sizeof cn);
@@ -862,9 +1192,14 @@ static void AfterCall(void* obj, void* func) {
     }
     if (Is(fn, N_Tick)) {
         if (g_needBuild && g_list) { g_needBuild = false; Build(); }
+        else if (g_scrollTicks > 0) { --g_scrollTicks; SetScroll(g_scrollTo); }
         if (!g_tabsDone) FixTabs();
         PollTextDialog();
-        for (Row& r : g_rows) if (r.dirty) { r.dirty = false; Render(r); }
+        const int64_t now = NowMs();
+        for (Row& r : g_rows) {
+            if (r.until && now > r.until) { r.until = 0; r.value = r.restore; r.dirty = true; }
+            if (r.dirty) { r.dirty = false; Render(r); }
+        }
     }
 }
 
