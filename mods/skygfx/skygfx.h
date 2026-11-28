@@ -104,6 +104,7 @@ struct Config {
     int gfxShadowDistance = 0;        // ShadowDistance
     int gfxAntiAliasing = 0;          // AntiAliasing
     int gfxTextureFiltering = 0;      // TextureFiltering
+    int gfxFrameRate = 0;             // FrameRate
     bool fsr = false;                 // FSR: AMD FSR 1 upscaling of UE's low-resolution frame (vkfx.cpp)
     int fsrSharpness = 1;             // FSRSharpness: 0 low, 1 medium, 2 high
 

@@ -81,6 +81,7 @@ const IniKey kKeys[] = {
     KEY("Graphics", "ShadowDistance", 'i', gfxShadowDistance),
     KEY("Graphics", "AntiAliasing", 'i', gfxAntiAliasing),
     KEY("Graphics", "TextureFiltering", 'i', gfxTextureFiltering),
+    KEY("Graphics", "FrameRate", 'i', gfxFrameRate),
     KEY("Graphics", "FSR", 'b', fsr),
     KEY("Graphics", "FSRSharpness", 'i', fsrSharpness),
     KEY("Debug", "ForceWeather", 'i', forceWeather),

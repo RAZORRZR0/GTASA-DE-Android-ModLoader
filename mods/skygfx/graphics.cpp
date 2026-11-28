@@ -1,6 +1,7 @@
 // [Graphics]: the PC-style detail settings DE's mobile menu folds into presets, as console variables the Android
 // mobile renderer still reads. Each key is a choice (ModMenu shows the labels from SkyGfx.ini); 0 keeps the game's
 // value. Ours are set with ECVF_SetByCode, which outranks the menu's scalability presets, so they survive preset changes.
+#include <mod/amlmod.h>
 #include <stdio.h>
 #include "skygfx.h"
 
@@ -31,6 +32,8 @@ Setting g_settings[] = {
     {&Config::gfxShadowDistance, 5, {{"r.Shadow.DistanceScale", {0.5f, 0.7f, 1, 1.5f, 2}, -2}}},
     {&Config::gfxAntiAliasing, 3, {{"r.MobileMSAA", {1, 2, 4}, -2}}},
     {&Config::gfxTextureFiltering, 5, {{"r.MaxAnisotropy", {1, 2, 4, 8, 16}, -2}}},
+    // t.MaxFPS is the phone's only 30 FPS cap: UE's frame pacer already runs at 60 (pace=60, rhi.SyncInterval=1).
+    {&Config::gfxFrameRate, 3, {{"t.MaxFPS", {30, 60, 0}, -2}}},
 };
 
 void Apply() {
@@ -61,7 +64,30 @@ void Status() {
     SKY_LOG("%s", line);
 }
 
+// The game re-applies its 30 FPS limit through UEngine::SetMaxFPS at the cvar's current priority, so it would
+// overwrite ours; while FrameRate is chosen, its calls carry our limit instead.
+void (*o_SetMaxFPS)(void*, float);
+void H_SetMaxFPS(void* engine, float fps) {
+    static const float kFps[] = {30, 60, 0};  // same as the FrameRate row in g_settings
+    const int choice = cfg.gfxFrameRate;
+    if (choice >= 1 && choice <= 3) fps = kFps[choice - 1];
+    o_SetMaxFPS(engine, fps);
+}
+
+// A loaded save brings the 30 FPS limit back by a path that skips UEngine::SetMaxFPS (seen on device: 30 FPS until
+// the next ini reload), so a chosen FrameRate is re-applied about every 2 s from the time-of-day tick.
+void ReapplyFrameRate(void*, void*, float, float) {
+    static int frames;
+    if (!OnGameThread() || ++frames % 120 != 0) return;
+    static const float kFps[] = {30, 60, 0};
+    const int choice = cfg.gfxFrameRate;
+    if (choice >= 1 && choice <= 3) SetCVarFloat("t.MaxFPS", kFps[choice - 1]);
+}
+
 void Init() {
+    void* p = Sym("_ZN7UEngine9SetMaxFPSEf");
+    if (!p || !aml->Hook(p, (void*)&H_SetMaxFPS, (void**)&o_SetMaxFPS)) SKY_LOG("Graphics: SetMaxFPS hook failed");
+    Observe(Point::Tick, ReapplyFrameRate);
     if (cfg.log >= 1) Status();
 }
 

@@ -95,7 +95,8 @@ void PostFog(void* self, void*, float, float) {
     const bool classic = cfg.enabled && cfg.atmosphereMode == 0;
     if (classic) {
         if (g_deCloud < 0) g_deCloud = GetCVarInt(kCloudCVar, -1);
-        if (g_deCloud >= 0) SetCVarInt(kCloudCVar, 0);
+        // Written only when it is not 0 already: setting it every frame cost ~25 FPS on a Poco F6 (35 -> 62 FPS).
+        if (g_deCloud >= 0 && GetCVarInt(kCloudCVar, 0) != 0) SetCVarInt(kCloudCVar, 0);
     } else if (g_deCloud >= 0) {
         SetCVarInt(kCloudCVar, g_deCloud);
         g_deCloud = -1;
