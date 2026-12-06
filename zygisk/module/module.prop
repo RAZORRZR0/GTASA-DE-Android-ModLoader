@@ -1,0 +1,6 @@
+id=gtasa_de_aml
+name=GTA SA DE Mod Loader (AML)
+version=v1.0.0
+versionCode=1
+author=RAZORRZR0
+description=Loads AML and the mods in Android/data/com.rockstargames.gtasa.de/mods/ into the unmodified game. Needs Zygisk.

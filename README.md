@@ -23,6 +23,8 @@ This repo contains:
   `Android/data/<pkg>/paks/` above the game's paks (e.g. GTA Radio Restore's
   six PC station paks, which load as-is). `loadingmusic` ports SALoadingMusic
   (PC): one of the eight `S_00N` loading themes plays while a save loads.
+- `zygisk/`: a Zygisk module that loads AML into the unmodified game on rooted
+  phones (see Install).
 - `sdk/`: `gtade.h` (SEH-free safe-read helpers) and `test_host.cpp`.
 - `docs/`: research notes, settings table, build notes.
 
@@ -56,6 +58,28 @@ From a PC instead:
    `Android/data/com.rockstargames.gtasa.de/mods/` and its `.ini`/data files to
    `Android/data/com.rockstargames.gtasa.de/configs/`. The defaults are in
    `docs/settings-defaults.md`.
+
+### Rooted phone (no APK changes)
+
+The Zygisk module in `zygisk/` loads AML into the installed game as it is,
+right after `libUE4.so`, the same place the APK patch loads it. Needs Magisk
+with Zygisk, or KernelSU/APatch with Zygisk Next. Build it with
+`zygisk/build.sh` or take `gtasa-de-aml-zygisk.zip` from the releases.
+
+1. Install GTA: SA DE 1.87.0 and start it once, so it creates
+   `Android/data/com.rockstargames.gtasa.de/`.
+2. Install `gtasa-de-aml-zygisk.zip` in Magisk/KernelSU/APatch and reboot.
+3. Unzip `gtasa-de-mods.zip` into `Android/data/com.rockstargames.gtasa.de/`
+   with a root file manager, so you get `mods/`, `configs/` and `cleo/` there.
+   If you copy them over adb instead, give them to the game's user id:
+   ```sh
+   su -c 'U=$(stat -c %u /data/data/com.rockstargames.gtasa.de); chown -R $U:1078 /data/media/0/Android/data/com.rockstargames.gtasa.de'
+   ```
+4. Start the game. `adb logcat -s AMLZygisk AML` shows `AML loaded` and the mods.
+
+To remove a mod, delete its `.so` from `mods/`. To turn everything off,
+disable the module and reboot. Rubbish-DE is only in the Morphe patches: it
+builds its pak from the game's files with the patched APK's Java code.
 
 ## Credits and licenses
 
